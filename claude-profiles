@@ -1,0 +1,230 @@
+#!/bin/sh
+# claude-profiles — run Claude Code under named profiles (separate accounts)
+# https://github.com/janoelze/claude-profiles
+
+PROFILES_DIR="${CLAUDE_PROFILES_DIR:-$HOME/.claude-profiles}"
+DEFAULT_DIR="$HOME/.claude"
+CLAUDE_BIN="${CLAUDE_PROFILES_BIN:-claude}"
+BAR_WIDTH=20
+
+usage() {
+  cat <<'EOF'
+usage: claude-profiles <command> [args]
+
+  list                list profiles
+  add <name>          create a profile
+  remove <name>       delete a profile and its data
+  run <name> [args]   run claude under a profile (args pass through)
+  limits [name ...]   show plan usage for profiles (default: all)
+  dir <name>          print a profile's config dir
+  help                show this help
+
+The profile "default" is your existing ~/.claude login.
+EOF
+}
+
+die() { echo "claude-profiles: $*" >&2; exit 1; }
+
+valid_name() {
+  case "$1" in
+    ''|*[!a-zA-Z0-9_-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+profile_dir() {
+  [ "$1" = "default" ] && { echo "$DEFAULT_DIR"; return; }
+  echo "$PROFILES_DIR/$1"
+}
+
+require_profile() {
+  valid_name "$1" || die "invalid profile name: $1"
+  [ -d "$(profile_dir "$1")" ] || die "no such profile: $1 (try: claude-profiles list)"
+}
+
+sha256_prefix() {
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | cut -c1-8
+  else
+    printf '%s' "$1" | sha256sum | cut -c1-8
+  fi
+}
+
+# Print the profile's OAuth access token, or nothing if not logged in.
+# macOS stores credentials in the Keychain; the service name is suffixed
+# with sha256(config dir)[0:8] when CLAUDE_CONFIG_DIR is set. Elsewhere
+# credentials live in <config dir>/.credentials.json.
+access_token() {
+  name=$1
+  dir=$(profile_dir "$name")
+  if [ "$(uname)" = "Darwin" ]; then
+    if [ "$name" = "default" ]; then
+      svc="Claude Code-credentials"
+    else
+      svc="Claude Code-credentials-$(sha256_prefix "$dir")"
+    fi
+    security find-generic-password -s "$svc" -w 2>/dev/null \
+      | jq -r '.claudeAiOauth.accessToken // empty'
+  else
+    jq -r '.claudeAiOauth.accessToken // empty' "$dir/.credentials.json" 2>/dev/null
+  fi
+}
+
+cmd_list() {
+  echo "default"
+  [ -d "$PROFILES_DIR" ] || return 0
+  for d in "$PROFILES_DIR"/*/; do
+    [ -d "$d" ] || continue
+    basename "$d"
+  done
+}
+
+cmd_add() {
+  name=${1:-}; [ -n "$name" ] || die "usage: claude-profiles add <name>"
+  valid_name "$name" || die "invalid profile name: $name (use letters, digits, - and _)"
+  [ "$name" = "default" ] && die "\"default\" is reserved for ~/.claude"
+  dir=$(profile_dir "$name")
+  [ -d "$dir" ] && die "profile already exists: $name"
+  mkdir -p "$dir"
+  seeded=""
+  for f in settings.json CLAUDE.md; do
+    [ -f "$DEFAULT_DIR/$f" ] && cp "$DEFAULT_DIR/$f" "$dir/$f" && seeded="$seeded $f"
+  done
+  echo "created $name ($dir)"
+  [ -n "$seeded" ] && echo "seeded from ~/.claude:$seeded"
+  echo "next: claude-profiles run $name, then /login"
+}
+
+cmd_remove() {
+  name=${1:-}; [ -n "$name" ] || die "usage: claude-profiles remove <name>"
+  [ "$name" = "default" ] && die "refusing to remove ~/.claude"
+  require_profile "$name"
+  dir=$(profile_dir "$name")
+  printf 'delete %s and all its sessions? [y/N] ' "$dir"
+  read -r answer
+  case "$answer" in
+    y|Y)
+      rm -rf "$dir"
+      echo "removed $name"
+      if [ "$(uname)" = "Darwin" ]; then
+        echo "note: the Keychain item \"Claude Code-credentials-$(sha256_prefix "$dir")\" remains; delete it in Keychain Access if you want."
+      fi
+      ;;
+    *) echo "aborted" ;;
+  esac
+}
+
+cmd_run() {
+  name=${1:-}; [ -n "$name" ] || die "usage: claude-profiles run <name> [claude args]"
+  require_profile "$name"
+  shift
+  if [ "$name" = "default" ]; then
+    exec "$CLAUDE_BIN" "$@"
+  fi
+  CLAUDE_CONFIG_DIR=$(profile_dir "$name") exec "$CLAUDE_BIN" "$@"
+}
+
+cmd_dir() {
+  name=${1:-}; [ -n "$name" ] || die "usage: claude-profiles dir <name>"
+  require_profile "$name"
+  profile_dir "$name"
+}
+
+# --- limits ---------------------------------------------------------------
+
+humanize_reset() {
+  iso=$(printf '%s' "$1" | sed -E 's/\.[0-9]+//; s/\+00:00$//; s/Z$//')
+  if [ "$(uname)" = "Darwin" ]; then
+    epoch=$(TZ=UTC date -j -f "%Y-%m-%dT%H:%M:%S" "$iso" +%s 2>/dev/null)
+  else
+    epoch=$(date -u -d "$iso" +%s 2>/dev/null)
+  fi
+  [ -n "$epoch" ] || { printf '%s' "$1"; return; }
+  diff=$(( epoch - $(date +%s) ))
+  [ "$diff" -lt 0 ] && diff=0
+  if [ "$diff" -ge 86400 ]; then
+    printf '%dd %dh' $(( diff / 86400 )) $(( (diff % 86400) / 3600 ))
+  else
+    printf '%dh %dm' $(( diff / 3600 )) $(( (diff % 3600) / 60 ))
+  fi
+}
+
+bar() {
+  pct=$1
+  filled=$(( (pct * BAR_WIDTH + 50) / 100 ))
+  [ "$filled" -gt "$BAR_WIDTH" ] && filled=$BAR_WIDTH
+  if [ "$pct" -ge 90 ]; then printf '\033[31m'
+  elif [ "$pct" -ge 70 ]; then printf '\033[33m'
+  else printf '\033[32m'; fi
+  i=0
+  while [ "$i" -lt "$filled" ]; do printf '█'; i=$((i+1)); done
+  printf '\033[0m\033[2m'
+  while [ "$i" -lt "$BAR_WIDTH" ]; do printf '░'; i=$((i+1)); done
+  printf '\033[0m'
+}
+
+row() { # row <label> <pct> <note>
+  pct=$(printf '%.0f' "$2")
+  printf '  \033[2m%-9s\033[0m ' "$1"
+  bar "$pct"
+  printf ' %3d%%  \033[2m%s\033[0m\n' "$pct" "$3"
+}
+
+limits_for() {
+  name=$1
+  printf '\033[1m%s\033[0m\n' "$name"
+  tok=$(access_token "$name")
+  if [ -z "$tok" ]; then
+    printf '  \033[2mnot logged in — run: claude-profiles run %s, then /login\033[0m\n' "$name"
+    return
+  fi
+  resp=$(curl -s -m 10 -w '\n%{http_code}' "https://api.anthropic.com/api/oauth/usage" \
+    -H "Authorization: Bearer $tok" -H "anthropic-beta: oauth-2025-04-20")
+  code=$(printf '%s' "$resp" | tail -1)
+  body=$(printf '%s' "$resp" | sed '$d')
+  if [ "$code" = "401" ]; then
+    printf '  \033[2mtoken expired — open a session once to refresh it\033[0m\n'
+    return
+  elif [ "$code" != "200" ]; then
+    printf '  \033[2merror fetching usage (HTTP %s)\033[0m\n' "$code"
+    return
+  fi
+  row "session" "$(printf '%s' "$body" | jq -r '.five_hour.utilization // 0')" \
+    "resets $(humanize_reset "$(printf '%s' "$body" | jq -r '.five_hour.resets_at // empty')")"
+  row "week" "$(printf '%s' "$body" | jq -r '.seven_day.utilization // 0')" \
+    "resets $(humanize_reset "$(printf '%s' "$body" | jq -r '.seven_day.resets_at // empty')")"
+  printf '%s' "$body" | jq -r '
+    .limits[]? | select(.scope != null and .scope.model != null)
+    | [(.scope.model.display_name // "model" | ascii_downcase), .percent, .resets_at] | @tsv' \
+  | while IFS="$(printf '\t')" read -r mname pct resets; do
+      row "$mname" "$pct" "weekly - resets $(humanize_reset "$resets")"
+    done
+}
+
+cmd_limits() {
+  command -v jq >/dev/null 2>&1 || die "limits requires jq"
+  if [ $# -eq 0 ]; then
+    set -- $(cmd_list)
+  fi
+  first=1
+  for name in "$@"; do
+    require_profile "$name"
+    [ "$first" = 1 ] && first=0 || echo
+    limits_for "$name"
+  done
+}
+
+# --- main -----------------------------------------------------------------
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  list)    cmd_list "$@" ;;
+  add)     cmd_add "$@" ;;
+  remove)  cmd_remove "$@" ;;
+  run)     cmd_run "$@" ;;
+  limits)  cmd_limits "$@" ;;
+  dir)     cmd_dir "$@" ;;
+  help|-h|--help) usage ;;
+  *) die "unknown command: $cmd (try: claude-profiles help)" ;;
+esac
