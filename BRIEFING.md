@@ -30,7 +30,7 @@ profile at once.
 - **Subcommands:** `list`, `add <name>`, `remove <name>`, `run <name>
   [claude args…]`, `limits [name…]`, `dir <name>`, `help`. Nothing else.
 - `add` seeds `settings.json` and `CLAUDE.md` from `~/.claude` when present
-  (so themes/statusline carry over), tells the user to `run <name>` +
+  (so themes and preferences carry over), tells the user to `run <name>` +
   `/login` once. No flags.
 - `run` execs `claude` (first hit on PATH, override with
   `$CLAUDE_PROFILES_BIN`) with `CLAUDE_CONFIG_DIR` set.
@@ -40,9 +40,10 @@ profile at once.
 - `limits` renders per-profile blocks with 20-char bars, green/yellow/red at
   70/90%, relative reset times. Fails soft per profile (not logged in /
   expired token / HTTP error → one dim line).
+- `run` announces the active profile on startup (one line to stderr), so
+  there's never doubt about which account a session is on.
 - **Non-goals:** auto-switching by directory (users can build it on `dir`),
-  statusline integration (README shows the recipe instead), Windows,
-  removing/renaming the default profile, any daemon/cache.
+  Windows, removing/renaming the default profile, any daemon/cache.
 
 ## Repo layout
 
@@ -57,8 +58,8 @@ LICENSE           # MIT
   Installer copies the script to `~/.local/bin/claude-profiles`, chmod +x,
   warns if that dir isn't on PATH. No sudo, no package managers.
 - **README follows unix man-page conventions:** NAME, SYNOPSIS, DESCRIPTION,
-  COMMANDS, ENVIRONMENT, FILES, EXAMPLES, NOTES (the two tricks +
-  statusline recipe), BUGS, LICENSE.
+  COMMANDS, ENVIRONMENT, FILES, EXAMPLES, NOTES (the two tricks), BUGS,
+  LICENSE.
 
 ## Tone
 

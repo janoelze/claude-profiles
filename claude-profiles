@@ -118,6 +118,7 @@ cmd_run() {
   name=${1:-}; [ -n "$name" ] || die "usage: claude-profiles run <name> [claude args]"
   require_profile "$name"
   shift
+  echo "claude-profiles: $name ($(profile_dir "$name"))" >&2
   if [ "$name" = "default" ]; then
     exec "$CLAUDE_BIN" "$@"
   fi

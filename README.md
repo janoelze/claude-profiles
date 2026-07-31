@@ -55,8 +55,9 @@ Installs a single POSIX shell script to `~/.local/bin`. Requires `curl` and
   is left behind (the command prints its name).
 
 **run** *name* [*args...*]
-: Exec `claude` under the profile. Everything after the name is passed
-  through, e.g. `claude-profiles run work --resume`.
+: Exec `claude` under the profile, printing which profile is active on
+  startup. Everything after the name is passed through, e.g.
+  `claude-profiles run work --resume`.
 
 **limits** [*name...*]
 : Show session, weekly, and model-scoped plan usage per profile, with reset
@@ -138,16 +139,6 @@ Two observations make this work:
    and header `anthropic-beta: oauth-2025-04-20`). `limits` calls it
    directly, which is what makes cross-profile visibility possible without
    opening sessions.
-
-**Statusline recipe** — show the active profile inside Claude Code. The
-statusline command inherits `CLAUDE_CONFIG_DIR`, so in your statusline
-script:
-
-```sh
-if [ -n "$CLAUDE_CONFIG_DIR" ]; then
-  printf ' [%s]' "$(basename "$CLAUDE_CONFIG_DIR")"
-fi
-```
 
 ## BUGS
 
