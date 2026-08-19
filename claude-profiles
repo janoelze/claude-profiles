@@ -17,6 +17,9 @@ usage: claude-profiles <command> [args]
   run <name> [args]   run claude under a profile (args pass through)
   limits [name ...]   show plan usage for profiles (default: all)
   dir <name>          print a profile's config dir
+  sessions [name ...] list conversations, newest first
+  move <session> <name>
+                      move a conversation to another profile (-r resumes it)
   help                show this help
 
 The profile "default" is your existing ~/.claude login.
@@ -215,6 +218,343 @@ cmd_limits() {
   done
 }
 
+# --- sessions -------------------------------------------------------------
+
+# A conversation is a JSONL transcript at
+#   <config dir>/projects/<encoded cwd>/<session id>.jsonl
+# alongside optional sidecars (subagent transcripts, /rewind snapshots, per
+# session env). `claude --resume <id>` resolves an id across every project
+# dir in the active config dir, so moving a conversation between accounts is
+# a file move — the history comes along, only the account answering changes.
+
+SESSION_LIST_COUNT=10
+UNAME=$(uname)
+
+is_tty() { [ -t 1 ]; }
+sgr() { is_tty && printf '%s' "$1"; }
+
+stat_mtime() {
+  if [ "$UNAME" = "Darwin" ]; then stat -f %m "$1" 2>/dev/null
+  else stat -c %Y "$1" 2>/dev/null; fi
+}
+
+stat_size() {
+  if [ "$UNAME" = "Darwin" ]; then stat -f %z "$1" 2>/dev/null
+  else stat -c %s "$1" 2>/dev/null; fi
+}
+
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+tilde() { case "$1" in "$HOME"*) printf '~%s' "${1#$HOME}" ;; *) printf '%s' "$1" ;; esac; }
+
+# Trim a path to width from the left, so the leaf stays readable.
+trunc_left() {
+  s=$1; w=${2:-26}
+  if [ "${#s}" -le "$w" ]; then printf '%s' "$s"
+  else printf '...%s' "$(printf '%s' "$s" | cut -c $(( ${#s} - w + 4 ))-)"; fi
+}
+
+human_size() {
+  b=${1:-0}
+  if [ "$b" -ge 1048576 ]; then printf '%dM' $(( (b + 524288) / 1048576 ))
+  elif [ "$b" -ge 1024 ]; then printf '%dK' $(( (b + 512) / 1024 ))
+  else printf '%dB' "$b"; fi
+}
+
+human_age() {
+  d=$(( $(date +%s) - ${1:-0} ))
+  [ "$d" -lt 0 ] && d=0
+  if [ "$d" -ge 86400 ]; then printf '%dd' $(( d / 86400 ))
+  elif [ "$d" -ge 3600 ]; then printf '%dh' $(( d / 3600 ))
+  elif [ "$d" -ge 60 ]; then printf '%dm' $(( d / 60 ))
+  else printf 'now'; fi
+}
+
+# Claude Code names a project dir after its cwd with every / and . turned
+# into a -. Only needed to find "the session for this directory"; moves copy
+# the source dir name verbatim, so the encoding never has to be reversed.
+encode_cwd() { printf '%s' "$1" | tr '/.' '--'; }
+
+session_id_of() { b=$(basename "$1"); printf '%s' "${b%.jsonl}"; }
+
+# "<mtime>\t<path>" for every transcript in a profile, newest first.
+session_index() {
+  d=$(profile_dir "$1")
+  [ -d "$d/projects" ] || return 0
+  find "$d/projects" -type f -name '*.jsonl' 2>/dev/null | while IFS= read -r f; do
+    printf '%s\t%s\n' "$(stat_mtime "$f")" "$f"
+  done | sort -rn
+}
+
+# Claude writes an ai-title record whenever it renames a conversation; the
+# last one wins. Anchored to the start of the line so a transcript that
+# merely quotes the string (a session about this tool, say) can't match.
+session_title() {
+  line=$(tail -c 400000 "$1" 2>/dev/null | grep '^{"type":"ai-title"' | tail -1)
+  [ -n "$line" ] || line=$(grep '^{"type":"ai-title"' "$1" 2>/dev/null | tail -1)
+  [ -n "$line" ] || return 0
+  printf '%s' "$line" | jq -r '.aiTitle // .lastPrompt // empty' 2>/dev/null | tr -d '\n' | cut -c1-72
+}
+
+# The dir the session was launched in. Parsed as JSON rather than grepped:
+# tool output routinely embeds a "cwd" of its own, and only the top-level
+# field is the session's. Falls back to the latest entry for transcripts
+# whose opening records predate the field.
+session_cwd() {
+  c=$(head -n 60 "$1" 2>/dev/null | jq -Rr 'fromjson? | .cwd // empty' 2>/dev/null | head -1)
+  [ -n "$c" ] || c=$(tail -n 400 "$1" 2>/dev/null | jq -Rr 'fromjson? | .cwd // empty' 2>/dev/null | tail -1)
+  printf '%s' "$c"
+}
+
+# Echoes the pid if the session is open right now. Moving a live session
+# would leave that process appending to a transcript that is no longer there.
+session_live_pid() {
+  d=$(profile_dir "$1")
+  [ -d "$d/sessions" ] || return 0
+  for f in "$d"/sessions/*.json; do
+    [ -f "$f" ] || continue
+    grep -q "\"sessionId\":\"$2\"" "$f" 2>/dev/null || continue
+    pid=$(basename "$f" .json)
+    case "$pid" in *[!0-9]*) continue ;; esac
+    if kill -0 "$pid" 2>/dev/null; then printf '%s' "$pid"; return 0; fi
+  done
+  return 0
+}
+
+# resolve_session <profile> <selector> -> transcript path, or 1 if no match.
+# Selectors: "." (newest here), "last", an id or id prefix, a title substring.
+resolve_session() {
+  name=$1; sel=$2; d=$(profile_dir "$name")
+  [ -d "$d/projects" ] || return 1
+  case "$sel" in
+    .|here)
+      enc=$(encode_cwd "$PWD")
+      hits=$(session_index "$name" | grep -F "$d/projects/$enc/" | head -1 | cut -f2-) ;;
+    last|-)
+      hits=$(session_index "$name" | head -1 | cut -f2-) ;;
+    *)
+      hits=$(find "$d/projects" -type f -name "$sel*.jsonl" 2>/dev/null)
+      if [ -z "$hits" ]; then
+        needle=$(lower "$sel")
+        hits=$(session_index "$name" | head -50 | cut -f2- | while IFS= read -r f; do
+          t=$(lower "$(session_title "$f")")
+          [ "${t#*$needle}" != "$t" ] && printf '%s\n' "$f"
+        done)
+      fi ;;
+  esac
+  [ -n "$hits" ] || return 1
+  # Ambiguous: list the candidates and report it distinctly (2), since an
+  # `exit` here would only leave the command substitution the caller ran us in.
+  if [ "$(printf '%s\n' "$hits" | wc -l)" -gt 1 ]; then
+    echo "claude-profiles: \"$sel\" matches more than one session in $name:" >&2
+    printf '%s\n' "$hits" | while IFS= read -r f; do
+      printf '  %s  %s\n' "$(printf '%.8s' "$(session_id_of "$f")")" "$(session_title "$f")" >&2
+    done
+    echo "claude-profiles: pick one by id prefix" >&2
+    return 2
+  fi
+  printf '%s' "$hits"
+}
+
+cmd_sessions() {
+  command -v jq >/dev/null 2>&1 || die "sessions requires jq"
+  count=$SESSION_LIST_COUNT; here=0; want=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n) count=${2:-$SESSION_LIST_COUNT}; shift 2 ;;
+      --here) here=1; shift ;;
+      -h|--help) echo "usage: claude-profiles sessions [profile...] [-n count] [--here]"; return 0 ;;
+      -*) die "sessions: unknown option: $1" ;;
+      *) want="$want $1"; shift ;;
+    esac
+  done
+  [ -n "$want" ] || want=$(cmd_list)
+  enc=$(encode_cwd "$PWD")
+  first=1
+  for name in $want; do
+    require_profile "$name"
+    [ "$first" = 1 ] && first=0 || echo
+    printf '%s%s%s\n' "$(sgr '\033[1m')" "$name" "$(sgr '\033[0m')"
+    idx=$(session_index "$name")
+    [ "$here" = 1 ] && idx=$(printf '%s\n' "$idx" | grep -F "/projects/$enc/")
+    if [ -z "$idx" ]; then
+      printf '  %sno sessions%s\n' "$(sgr '\033[2m')" "$(sgr '\033[0m')"
+      continue
+    fi
+    printf '%s\n' "$idx" | head -n "$count" | while IFS="$(printf '\t')" read -r m f; do
+      mark=' '; case "$f" in */projects/"$enc"/*) mark='*' ;; esac
+      printf '  %s %-8s  %5s %4s  %s%-26s%s  %s\n' \
+        "$mark" "$(printf '%.8s' "$(session_id_of "$f")")" \
+        "$(human_size "$(stat_size "$f")")" "$(human_age "$m")" \
+        "$(sgr '\033[2m')" "$(trunc_left "$(tilde "$(session_cwd "$f")")" 26)" "$(sgr '\033[0m')" \
+        "$(session_title "$f")"
+    done
+  done
+}
+
+# --- move -----------------------------------------------------------------
+
+move_usage() {
+  cat <<'EOF'
+usage: claude-profiles move <session> <profile> [options]
+
+  <session>   . (newest here) | last | id or id prefix | title substring
+  <profile>   profile to move the conversation to
+
+  -r, --resume     resume the session afterwards, in its original directory
+      --fork       resume under a new session id, leaving the moved one intact
+      --copy       leave the source copy in place
+      --from NAME  source profile (default: wherever the session is found)
+  -y, --yes        do not ask for confirmation
+      --dry-run    show what would move, change nothing
+      --porcelain  print "<id>\t<cwd>" instead of prose, for scripts
+      --force      move even if the session is open right now
+EOF
+}
+
+cmd_move() {
+  command -v jq >/dev/null 2>&1 || die "move requires jq"
+  sel=""; target=""; from=""; resume=0; fork=0; copy=0; yes=0; dry=0; porcelain=0; force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -r|--resume) resume=1; shift ;;
+      --fork)      fork=1; resume=1; shift ;;
+      --copy)      copy=1; shift ;;
+      --from)      from=${2:-}; shift 2 ;;
+      -y|--yes)    yes=1; shift ;;
+      --dry-run)   dry=1; shift ;;
+      --porcelain) porcelain=1; shift ;;
+      --force)     force=1; shift ;;
+      -h|--help)   move_usage; return 0 ;;
+      -*)          die "move: unknown option: $1" ;;
+      *)
+        if [ -z "$sel" ]; then sel=$1
+        elif [ -z "$target" ]; then target=$1
+        else die "move: unexpected argument: $1"; fi
+        shift ;;
+    esac
+  done
+  if [ "$porcelain" = 1 ]; then exec 3>&2; else exec 3>&1; fi
+  [ -n "$sel" ] || { move_usage >&2; exit 1; }
+  [ -n "$target" ] || die "move: no target profile (usage: claude-profiles move <session> <profile>)"
+  require_profile "$target"
+
+  # Find the session. With --from, look only there; otherwise search every
+  # other profile so the common case needs no source at all.
+  file=""; source=""
+  if [ -n "$from" ]; then
+    require_profile "$from"
+    [ "$from" = "$target" ] && die "move: source and target are both \"$target\""
+    file=$(resolve_session "$from" "$sel"); rc=$?
+    [ "$rc" -eq 2 ] && exit 1
+    [ "$rc" -eq 0 ] || die "move: no session matching \"$sel\" in $from"
+    source=$from
+  else
+    for name in $(cmd_list); do
+      [ "$name" = "$target" ] && continue
+      f=$(resolve_session "$name" "$sel"); rc=$?
+      [ "$rc" -eq 2 ] && exit 1
+      [ "$rc" -eq 0 ] || continue
+      [ -n "$f" ] || continue
+      if [ -n "$file" ]; then
+        die "move: \"$sel\" matches sessions in both $source and $name — pass --from"
+      fi
+      file=$f; source=$name
+    done
+    [ -n "$file" ] || die "move: no session matching \"$sel\" outside $target (try: claude-profiles sessions)"
+  fi
+
+  id=$(session_id_of "$file")
+  srcdir=$(profile_dir "$source")
+  dstdir=$(profile_dir "$target")
+  encdir=${file#"$srcdir/projects/"}; encdir=${encdir%%/*}
+  dest="$dstdir/projects/$encdir/$id.jsonl"
+  [ -e "$dest" ] && die "move: $target already has session $id"
+
+  if [ "$force" = 0 ]; then
+    pid=$(session_live_pid "$source" "$id")
+    [ -n "$pid" ] && die "move: session $id is open right now (pid $pid) — close it first, or pass --force"
+  fi
+
+  title=$(session_title "$file")
+  scwd=$(session_cwd "$file")
+  bridges=$(grep -c '"type":"bridge-session"' "$file" 2>/dev/null || true)
+  subagents=0
+  [ -d "${file%.jsonl}" ] && subagents=$(find "${file%.jsonl}" -type f -name '*.jsonl' 2>/dev/null | wc -l | tr -d ' ')
+  snapshots=0
+  [ -d "$srcdir/file-history/$id" ] && snapshots=$(find "$srcdir/file-history/$id" -type f 2>/dev/null | wc -l | tr -d ' ')
+
+  printf '%s%s -> %s%s\n' "$(sgr '\033[1m')" "$source" "$target" "$(sgr '\033[0m')" >&3
+  printf '  session   %s\n' "$id" >&3
+  [ -n "$title" ] && printf '            %s"%s"%s\n' "$(sgr '\033[2m')" "$title" "$(sgr '\033[0m')" >&3
+  [ -n "$scwd" ] && printf '  cwd       %s\n' "$(tilde "$scwd")" >&3
+  extras=""
+  [ "$subagents" -gt 0 ] && extras="$extras, $subagents subagent transcript(s)"
+  [ "$snapshots" -gt 0 ] && extras="$extras, $snapshots rewind snapshot(s)"
+  [ -d "$srcdir/session-env/$id" ] && extras="$extras, session env"
+  printf '  moving    transcript %s%s\n' "$(human_size "$(stat_size "$file")")" "$extras" >&3
+  if [ "${bridges:-0}" -gt 0 ]; then
+    printf '  dropping  %s cloud-session record(s) %s(they pin the transcript to %s)%s\n' \
+      "$bridges" "$(sgr '\033[2m')" "$source" "$(sgr '\033[0m')" >&3
+  fi
+  [ "$copy" = 1 ] && printf '  keeping   the %s copy\n' "$source" >&3
+  if [ -z "$(access_token "$target")" ]; then
+    printf '  %snote: %s is not logged in - resuming will ask you to /login%s\n' \
+      "$(sgr '\033[2m')" "$target" "$(sgr '\033[0m')" >&3
+  fi
+
+  if [ "$dry" = 1 ]; then
+    echo "dry run - nothing changed" >&3
+    return 0
+  fi
+
+  if [ "$yes" = 0 ]; then
+    printf 'move it? [y/N] ' >&3
+    read -r answer
+    case "$answer" in y|Y) ;; *) echo "aborted" >&3; return 1 ;; esac
+  fi
+
+  mkdir -p "$dstdir/projects/$encdir" || die "move: cannot write to $dstdir"
+  # bridge-session records carry the source account's ownerAccountUuid; drop
+  # them so the resumed conversation opens a fresh cloud session as $target.
+  if [ "${bridges:-0}" -gt 0 ]; then
+    grep -v '"type":"bridge-session"' "$file" > "$dest" || die "move: copy failed"
+  else
+    cp "$file" "$dest" || die "move: copy failed"
+  fi
+  [ -d "${file%.jsonl}" ] && cp -R "${file%.jsonl}" "$dstdir/projects/$encdir/"
+  for sub in file-history session-env; do
+    [ -d "$srcdir/$sub/$id" ] || continue
+    mkdir -p "$dstdir/$sub" && cp -R "$srcdir/$sub/$id" "$dstdir/$sub/"
+  done
+  if [ "$copy" = 0 ]; then
+    rm -rf "$file" "${file%.jsonl}" "$srcdir/file-history/$id" "$srcdir/session-env/$id"
+  fi
+
+  if [ "$porcelain" = 1 ]; then
+    printf '%s\t%s\n' "$id" "$scwd"
+    return 0
+  fi
+
+  echo
+  if [ "$resume" = 1 ]; then
+    if [ -n "$scwd" ] && [ -d "$scwd" ]; then
+      cd "$scwd" || die "move: cannot enter $scwd"
+      printf '%sresuming in %s%s\n' "$(sgr '\033[2m')" "$(tilde "$scwd")" "$(sgr '\033[0m')"
+    elif [ -n "$scwd" ]; then
+      printf '%s%s is gone — resuming here instead%s\n' "$(sgr '\033[2m')" "$(tilde "$scwd")" "$(sgr '\033[0m')"
+    fi
+    if [ "$fork" = 1 ]; then
+      cmd_run "$target" --resume "$id" --fork-session
+    else
+      cmd_run "$target" --resume "$id"
+    fi
+  else
+    echo "moved. resume it with:"
+    [ -n "$scwd" ] && printf '  cd %s\n' "$(tilde "$scwd")"
+    printf '  claude-profiles run %s --resume %s\n' "$target" "$id"
+  fi
+}
+
 # --- main -----------------------------------------------------------------
 
 cmd=${1:-help}
@@ -226,6 +566,8 @@ case "$cmd" in
   run)     cmd_run "$@" ;;
   limits)  cmd_limits "$@" ;;
   dir)     cmd_dir "$@" ;;
+  sessions) cmd_sessions "$@" ;;
+  move)    cmd_move "$@" ;;
   help|-h|--help) usage ;;
   *) die "unknown command: $cmd (try: claude-profiles help)" ;;
 esac
